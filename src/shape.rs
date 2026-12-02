@@ -180,10 +180,11 @@ fn script_segments(row: &RowText, cells: Range<usize>) -> Vec<(Range<usize>, boo
             continue;
         }
         let text = &row.text[row.cell_starts[cell]..row.cell_starts[cell + 1]];
-        // A space carries no script of its own. Keep it inside the current
-        // segment so Arabic words are shaped and laid out as one run instead
-        // of two separately centered runs with a large gap between them.
-        if current.is_some() && text.chars().all(char::is_whitespace) {
+        // Whitespace and punctuation carry no script of their own. Keep them
+        // inside the current segment so a sentence is shaped and laid out as
+        // one run instead of one run per comma and per period, each with its
+        // own pen and its own leftover cell slack.
+        if current.is_some() && !text.chars().any(char::is_alphanumeric) {
             continue;
         }
         let arabic = contains_arabic(text);
@@ -639,6 +640,25 @@ mod tests {
         let runs = shape(&text, &map, &faces);
         let arabic = runs.iter().find(|run| run.arabic).expect("Arabic segment");
         assert_eq!(arabic.slots, 0..cells.len());
+    }
+
+    #[test]
+    fn punctuation_stays_in_the_arabic_segment() {
+        let fonts = crate::fonts::FontSet::load("Consolas", "Arial", 14.0, 1.2)
+            .or_else(|_| crate::fonts::FontSet::load("DejaVu Sans Mono", "Arial", 14.0, 1.2))
+            .expect("a monospace font must exist");
+        if !fonts.has_arabic() {
+            eprintln!("skipping: no Arabic-capable system font installed");
+            return;
+        }
+        let faces = Faces::from_fonts(&fonts).expect("the loaded faces must parse");
+        let cells = ["م", "ر", "ح", "ب", "ا", "،", " ", "ي", "ا", "."];
+        let line = row(&cells);
+        let text = RowText::flatten(&line);
+        let map = VisualMap::identity(line.cells.len());
+        let runs = shape(&text, &map, &faces);
+        assert_eq!(runs.len(), 1, "a comma must not split the Arabic sentence");
+        assert_eq!(runs[0].slots, 0..cells.len());
     }
 
     #[test]
