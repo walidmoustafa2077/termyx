@@ -387,10 +387,14 @@ impl Renderer {
             let Some(line) = snapshot.lines.get(row) else {
                 continue;
             };
-            // An Arabic-only row is an RTL paragraph even when the configured
-            // base direction is left to right, so its ink is anchored to the
-            // right margin instead of to the end of its own cells.
-            let anchor_right = maps.get(row).is_some_and(|map| map.rtl_base());
+            let rtl_base = maps.get(row).is_some_and(|map| map.rtl_base());
+            // A row whose only letters are Arabic reads right to left even when
+            // the configured base direction is left to right, so its ink is
+            // anchored to the right margin. The anchor only moves the shaped run
+            // inside the cells it already owns; nothing is reordered, so a row
+            // that also holds a prompt or a TUI's borders keeps every glyph on
+            // its own column.
+            let anchor_right = rtl_base || row_is_arabic_only(line);
             for run in runs {
                 self.draw_shaped_run(
                     run,
@@ -1489,6 +1493,29 @@ impl Renderer {
 }
 
 /// Centers a cluster that fits its slot and scales one that does not.
+/// True when a row holds Arabic letters and no left-to-right letters, i.e. it is
+/// an Arabic paragraph even though the configured base direction may be `ltr`.
+///
+/// Only the letters decide: digits, punctuation, spaces and a TUI's box drawing
+/// characters are neutral here, so a bordered panel line still counts once its
+/// content is Arabic.
+fn row_is_arabic_only(line: &crate::term::RowSnapshot) -> bool {
+    let mut arabic = false;
+    for cell in &line.cells {
+        for ch in cell.text.chars() {
+            if ch.is_whitespace() || crate::bidi::is_bidi_control(ch) {
+                continue;
+            }
+            if shape::is_arabic_char(ch) {
+                arabic = true;
+            } else if ch.is_alphabetic() {
+                return false;
+            }
+        }
+    }
+    arabic
+}
+
 fn fit_cluster(natural: f32, slot_w: f32) -> (f32, f32) {
     if slot_w <= 0.0 || natural <= 0.0 {
         return (0.0, 1.0);
