@@ -880,42 +880,47 @@ impl Renderer {
         let scale = self.fonts.size_px * face_scale / units;
         // Shape the whole Arabic run continuously. Snapping each cluster to
         // its own cell leaves side-bearing gaps that break cursive joins.
-        let arabic_natural: f32 = run
-            .clusters
-            .iter()
-            .flat_map(|cluster| cluster.glyphs.iter())
-            .map(|glyph| glyph.x_advance as f32 * scale)
-            .sum();
-        // Connected Arabic forms are usually narrower than their cells. Rather
-        // than stretch the letterforms to fill the run's span, keep the shaped
-        // advances and hand the leftover cell slack to the spaces between the
-        // words, the way an Arabic typesetter justifies a line. Parking that
-        // slack at the run's edge instead reads as a hole in the middle of the
-        // line as soon as a row is built from more than one run. The run still
-        // occupies exactly its own cells, so the grid, the selection bands and
-        // the cursor keep their positions. A run that would overflow is shrunk
-        // instead, and one with no spaces keeps its natural width and stays on
-        // the paragraph's start edge.
         let arabic_span = (run.slots.end - run.slots.start) as f32 * cell_w;
-        let arabic_scale_x = if arabic_natural > arabic_span && arabic_natural > 0.0 {
-            arabic_span / arabic_natural
-        } else {
-            1.0
-        };
         let arabic_gaps = run
             .clusters
             .iter()
             .filter(|cluster| cluster.text.chars().all(char::is_whitespace))
             .count();
-        let arabic_justify = if arabic_scale_x == 1.0 && arabic_gaps > 0 {
-            (arabic_span - arabic_natural).max(0.0) / arabic_gaps as f32
+        // Proportional Arabic is about 60% as wide as the monospace cells the
+        // grid hands it. Neither of the two cheap ways of closing that
+        // difference looks set: parking the slack at the run's edge shifts the
+        // line away from its margin, and handing it to the word spaces opens
+        // gaps two cells wide. The letterforms therefore take the width the
+        // grid gives them and the words keep one cell between them. The same
+        // stretch applies to every glyph of the run, so the cursive joins
+        // survive, and the run still owns exactly its cells, so the grid, the
+        // selection bands and the cursor stay on their cells. A face that is
+        // already as wide as the cell, such as Kawkab Mono, keeps its metrics.
+        let arabic_letters: f32 = run
+            .clusters
+            .iter()
+            .filter(|cluster| !cluster.text.chars().all(char::is_whitespace))
+            .flat_map(|cluster| cluster.glyphs.iter())
+            .map(|glyph| glyph.x_advance as f32 * scale)
+            .sum();
+        let (arabic_scale_x, arabic_space) = if arabic_letters <= 0.0 {
+            (1.0, 0.0)
+        } else if arabic_gaps == 0 {
+            ((arabic_span / arabic_letters).min(1.0), 0.0)
         } else {
-            0.0
+            let letters_room = (arabic_span - arabic_gaps as f32 * cell_w).max(0.0);
+            let scale_x = (letters_room / arabic_letters).clamp(0.5, 2.0);
+            let space = (arabic_span - arabic_letters * scale_x) / arabic_gaps as f32;
+            (scale_x, space)
         };
-        let mut arabic_pen = if arabic_justify > 0.0 || !rtl_base {
-            padding + run.slots.start as f32 * cell_w
+        // A run that fills its cells starts on its margin; one that cannot (a
+        // single word, or a face narrower than the grid) keeps to the paragraph
+        // edge instead of leaving the slack between the words.
+        let arabic_ink = arabic_letters * arabic_scale_x + arabic_space * arabic_gaps as f32;
+        let mut arabic_pen = if rtl_base {
+            padding + run.slots.end as f32 * cell_w - arabic_ink
         } else {
-            padding + run.slots.end as f32 * cell_w - arabic_natural * arabic_scale_x
+            padding + run.slots.start as f32 * cell_w
         };
 
         for cluster in &run.clusters {
@@ -1021,8 +1026,8 @@ impl Renderer {
                 pen += glyph.x_advance as f32 * scale * scale_x;
             }
             if run.arabic {
-                if arabic_justify > 0.0 && cluster.text.chars().all(char::is_whitespace) {
-                    pen += arabic_justify;
+                if arabic_space > 0.0 && cluster.text.chars().all(char::is_whitespace) {
+                    pen += arabic_space - natural * scale_x;
                 }
                 arabic_pen = pen;
             }
@@ -3442,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_letters_keep_their_natural_width_instead_of_stretching() {
+    fn a_spaceless_arabic_word_keeps_its_natural_width() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3463,16 +3468,18 @@ mod tests {
         let snapshot = row_snapshot(cells);
         let map = VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr);
         let run = &map.runs()[0];
-        let run_end = renderer.padding() + run.slots.end as u32 * cell_w;
+        let run_span = (run.slots.end - run.slots.start) as u32 * cell_w;
         renderer.draw(&snapshot, &[map], None, None);
         renderer.sync();
 
         let columns = painted_columns(&renderer);
-        let rightmost = *columns.last().expect("Arabic must paint");
+        let first = *columns.first().expect("Arabic must paint");
+        let last = *columns.last().expect("Arabic must paint");
         assert!(
-            rightmost + cell_w < run_end,
-            "Arabic must keep natural advances and leave at least a cell unused \
-             at the run end (rightmost {rightmost}, run end {run_end}): {columns:?}"
+            (last - first) + cell_w < run_span,
+            "a run with no word spaces must keep its natural advances instead of \
+             stretching to its cells (painted {} px of {run_span}): {columns:?}",
+            last - first
         );
     }
 
@@ -3513,7 +3520,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_prose_justifies_across_its_cells_instead_of_leaving_holes() {
+    fn arabic_prose_fills_its_cells_and_keeps_one_cell_word_spaces() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3522,7 +3529,9 @@ mod tests {
         let cell_h = renderer.fonts.cell_h;
         // Commas and a full stop used to split the row into one run per mark,
         // and each run parked its leftover cells on one side, which showed up
-        // as a hole inside the line.
+        // as a hole inside the line. The row is one run now, and the run takes
+        // the width its cells give it instead of pushing the slack into the
+        // spaces between the words.
         let arabic = "لم يكن يلجأ، كان يرفع كفة فقط، كأنه يعرف أنني سأتوقف.";
         let cells: Vec<Cell> = arabic
             .chars()
@@ -3552,8 +3561,13 @@ mod tests {
             .max()
             .expect("painted columns");
         assert!(
-            (hole as f32) <= 3.0 * cell_w as f32,
-            "no gap inside the line may exceed three cells (widest {hole}): {columns:?}"
+            (hole as f32) <= 1.6 * cell_w as f32,
+            "no gap inside the line may exceed a word space (widest {hole} of \
+             {cell_w} px): {columns:?}"
+        );
+        assert!(
+            (hole as f32) >= 0.8 * cell_w as f32,
+            "the words must stay apart (widest gap {hole} of {cell_w} px): {columns:?}"
         );
     }
 

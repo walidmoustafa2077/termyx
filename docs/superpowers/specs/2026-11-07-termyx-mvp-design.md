@@ -299,7 +299,7 @@ The default is **LTR-anchored with embedded RTL runs**. This is the setting that
 
 Bidi is per row. A wrapped RTL paragraph is therefore ordered row by row; paragraph-level bidi across a wrap is impossible in a cell terminal without application cooperation. This is a documented limitation shared by other terminals.
 
-Inside a row, a shaped run keeps its natural advances: connected Arabic forms are narrower than their cells, and stretching the letterforms to the cell grid breaks the joins. The leftover cells are handed to the spaces between the words instead, the way an Arabic typesetter justifies a line, so a run fills exactly the cells it owns and leaves no hole in the middle of the line. The grid, the selection bands and the cursor stay on their cells.
+Inside a row, a shaped run takes the width its cells give it. Proportional Arabic is about 60% as wide as the monospace cells that hold it, and neither use of that slack looks set: leaving it at the run's edge shifts the line off its margin, and handing it to the word spaces opens gaps two cells wide between the words. The run therefore stretches its letterforms by one factor for the whole run — the joins are shaped before the stretch, so they survive — and keeps exactly one cell between the words. The run still owns exactly its cells, so the grid, the selection bands and the cursor stay on their cells. A run that would overflow is shrunk instead, a row with no spaces keeps its natural width and stays on the paragraph's edge, and a face that is already as wide as the cell, such as Kawkab Mono, needs no stretch at all.
 
 ### 7.6 Cursor
 
