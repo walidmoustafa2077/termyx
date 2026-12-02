@@ -76,8 +76,8 @@ menus, and symbol-font fallback.
 
 Not yet: Kawkab Mono as an auto-selected face (its narrow metrics render
 disconnected at 16 px), exact cell alignment for narrow Arabic runs, full
-OSC 133 shell integration, IME preedit, splits, AI,
-images.
+OSC 133 shell integration, IME preedit, splits, AI, and the kitty/iTerm2 image
+protocols (sixel is supported).
 
 ## Workflow
 
