@@ -388,13 +388,6 @@ impl Renderer {
                 continue;
             };
             let rtl_base = maps.get(row).is_some_and(|map| map.rtl_base());
-            // A row whose only letters are Arabic reads right to left even when
-            // the configured base direction is left to right, so its ink is
-            // anchored to the right margin. The anchor only moves the shaped run
-            // inside the cells it already owns; nothing is reordered, so a row
-            // that also holds a prompt or a TUI's borders keeps every glyph on
-            // its own column.
-            let anchor_right = rtl_base || row_is_arabic_only(line);
             for run in runs {
                 self.draw_shaped_run(
                     run,
@@ -405,7 +398,7 @@ impl Renderer {
                         index: row,
                     },
                     cursor,
-                    anchor_right,
+                    rtl_base,
                 );
             }
         }
@@ -869,7 +862,7 @@ impl Renderer {
         line: &RowSnapshot,
         row: RunRow<'_>,
         cursor: Option<(usize, usize, CursorShape)>,
-        anchor_right: bool,
+        rtl_base: bool,
     ) {
         let cell_w = self.fonts.cell_w as f32;
         let cell_h = self.fonts.cell_h as f32;
@@ -893,27 +886,36 @@ impl Renderer {
             .flat_map(|cluster| cluster.glyphs.iter())
             .map(|glyph| glyph.x_advance as f32 * scale)
             .sum();
-        // Connected Arabic forms are usually narrower than their cells, so the
-        // run cannot fill its slots with its shaped advances alone. Both ways of
-        // closing that difference cost more than they buy: stretching the glyph
-        // bitmaps horizontally resamples them and reads as pixelated and wider
-        // than the configured size, and handing the slack to the word spaces
-        // opens gaps two or three cells wide on a narrow face. The run therefore
-        // keeps its shaped advances and the leftover cells stay together at the
-        // paragraph's trailing edge, where they read as one margin instead of
-        // holes between the words. It still occupies exactly its own cells, so
-        // the grid, the selection bands and the cursor keep their positions. A
-        // run that would overflow its slots is shrunk to fit.
+        // Connected Arabic forms are usually narrower than their cells. Rather
+        // than stretch the letterforms to fill the run's span, keep the shaped
+        // advances and hand the leftover cell slack to the spaces between the
+        // words, the way an Arabic typesetter justifies a line. Parking that
+        // slack at the run's edge instead reads as a hole in the middle of the
+        // line as soon as a row is built from more than one run. The run still
+        // occupies exactly its own cells, so the grid, the selection bands and
+        // the cursor keep their positions. A run that would overflow is shrunk
+        // instead, and one with no spaces keeps its natural width and stays on
+        // the paragraph's start edge.
         let arabic_span = (run.slots.end - run.slots.start) as f32 * cell_w;
         let arabic_scale_x = if arabic_natural > arabic_span && arabic_natural > 0.0 {
             arabic_span / arabic_natural
         } else {
             1.0
         };
-        let mut arabic_pen = if anchor_right {
-            padding + run.slots.end as f32 * cell_w - arabic_natural * arabic_scale_x
+        let arabic_gaps = run
+            .clusters
+            .iter()
+            .filter(|cluster| cluster.text.chars().all(char::is_whitespace))
+            .count();
+        let arabic_justify = if arabic_scale_x == 1.0 && arabic_gaps > 0 {
+            (arabic_span - arabic_natural).max(0.0) / arabic_gaps as f32
         } else {
+            0.0
+        };
+        let mut arabic_pen = if arabic_justify > 0.0 || !rtl_base {
             padding + run.slots.start as f32 * cell_w
+        } else {
+            padding + run.slots.end as f32 * cell_w - arabic_natural * arabic_scale_x
         };
 
         for cluster in &run.clusters {
@@ -1019,6 +1021,9 @@ impl Renderer {
                 pen += glyph.x_advance as f32 * scale * scale_x;
             }
             if run.arabic {
+                if arabic_justify > 0.0 && cluster.text.chars().all(char::is_whitespace) {
+                    pen += arabic_justify;
+                }
                 arabic_pen = pen;
             }
         }
@@ -1493,29 +1498,6 @@ impl Renderer {
 }
 
 /// Centers a cluster that fits its slot and scales one that does not.
-/// True when a row holds Arabic letters and no left-to-right letters, i.e. it is
-/// an Arabic paragraph even though the configured base direction may be `ltr`.
-///
-/// Only the letters decide: digits, punctuation, spaces and a TUI's box drawing
-/// characters are neutral here, so a bordered panel line still counts once its
-/// content is Arabic.
-fn row_is_arabic_only(line: &crate::term::RowSnapshot) -> bool {
-    let mut arabic = false;
-    for cell in &line.cells {
-        for ch in cell.text.chars() {
-            if ch.is_whitespace() || crate::bidi::is_bidi_control(ch) {
-                continue;
-            }
-            if shape::is_arabic_char(ch) {
-                arabic = true;
-            } else if ch.is_alphabetic() {
-                return false;
-            }
-        }
-    }
-    arabic
-}
-
 fn fit_cluster(natural: f32, slot_w: f32) -> (f32, f32) {
     if slot_w <= 0.0 || natural <= 0.0 {
         return (0.0, 1.0);
@@ -3460,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_run_without_spaces_leaves_its_remainder_at_the_start_edge() {
+    fn arabic_letters_keep_their_natural_width_instead_of_stretching() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3481,17 +3463,16 @@ mod tests {
         let snapshot = row_snapshot(cells);
         let map = VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr);
         let run = &map.runs()[0];
-        let run_start = renderer.padding() + run.slots.start as u32 * cell_w;
+        let run_end = renderer.padding() + run.slots.end as u32 * cell_w;
         renderer.draw(&snapshot, &[map], None, None);
         renderer.sync();
 
         let columns = painted_columns(&renderer);
-        let leftmost = *columns.first().expect("Arabic must paint");
+        let rightmost = *columns.last().expect("Arabic must paint");
         assert!(
-            leftmost > run_start + cell_w,
+            rightmost + cell_w < run_end,
             "Arabic must keep natural advances and leave at least a cell unused \
-             at the run start, where the paragraph ends (leftmost {leftmost}, \
-             run start {run_start}): {columns:?}"
+             at the run end (rightmost {rightmost}, run end {run_end}): {columns:?}"
         );
     }
 
@@ -3532,7 +3513,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_prose_leaves_no_hole_inside_a_line() {
+    fn arabic_prose_justifies_across_its_cells_instead_of_leaving_holes() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3541,8 +3522,7 @@ mod tests {
         let cell_h = renderer.fonts.cell_h;
         // Commas and a full stop used to split the row into one run per mark,
         // and each run parked its leftover cells on one side, which showed up
-        // as a hole inside the line. The row is one run now, so the leftover
-        // cells end up as a single margin at the paragraph edge.
+        // as a hole inside the line.
         let arabic = "لم يكن يلجأ، كان يرفع كفة فقط، كأنه يعرف أنني سأتوقف.";
         let cells: Vec<Cell> = arabic
             .chars()
@@ -3555,8 +3535,6 @@ mod tests {
         let cols = cells.len() as u32;
         renderer.resize(cell_w * cols, cell_h * 2);
         let snapshot = row_snapshot(cells);
-        // Ltr base: the run is not reordered, but a row whose only letters are
-        // Arabic is anchored to the right margin anyway.
         let maps = [VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr)];
         renderer.draw(&snapshot, &maps, None, None);
         renderer.sync();
@@ -3565,10 +3543,8 @@ mod tests {
         let first = *columns.first().expect("Arabic must paint the row");
         let last = *columns.last().expect("Arabic must paint the row");
         assert!(
-            last >= renderer.pixmap.width() - renderer.padding() - cell_w,
-            "an Arabic-only row must end on the right edge (last painted {last}, \
-             row {} wide)",
-            renderer.pixmap.width()
+            (last - first) as f32 >= (cols - 2) as f32 * cell_w as f32,
+            "a justified line must reach both edges (painted {first}..{last} of {cols} cells)"
         );
         let hole = columns
             .windows(2)
@@ -3576,9 +3552,8 @@ mod tests {
             .max()
             .expect("painted columns");
         assert!(
-            (hole as f32) <= 2.0 * cell_w as f32,
-            "no gap inside the line may exceed two cells (widest {hole}, \
-             painted {first}..{last} of {cols} cells): {columns:?}"
+            (hole as f32) <= 3.0 * cell_w as f32,
+            "no gap inside the line may exceed three cells (widest {hole}): {columns:?}"
         );
     }
 

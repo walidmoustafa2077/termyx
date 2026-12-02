@@ -104,8 +104,7 @@ pub fn analyze(row: &RowSnapshot, base: BaseDirection) -> BidiRow {
         BaseDirection::Rtl => Some(Level::rtl()),
         BaseDirection::Auto => None,
     };
-    let mut info = BidiInfo::new(&text.text, base_level);
-    lift_trailing_neutrals(&mut info);
+    let info = BidiInfo::new(&text.text, base_level);
     let Some(paragraph) = info.paragraphs.first() else {
         return BidiRow {
             levels: vec![0; cols],
@@ -155,73 +154,6 @@ pub fn analyze(row: &RowSnapshot, base: BaseDirection) -> BidiRow {
         runs,
         rtl_base: paragraph.level.is_rtl(),
     }
-}
-
-/// Arabic prose ends with a full stop or a closing quote. Under a left-to-right
-/// paragraph UAX#9 gives that trailing neutral the paragraph level, so it is
-/// laid out after the Arabic run instead of at the end of the Arabic text and
-/// floats in the margin, detached from the words. Raise the trailing neutrals
-/// to the level of the Arabic they follow, which is what a right-to-left
-/// paragraph would have produced, so the mark lands at the text's own edge.
-///
-/// Only rows whose letters are all Arabic are touched: a row with Latin text is
-/// a mixed paragraph and keeps the standard resolution.
-fn lift_trailing_neutrals(info: &mut BidiInfo<'_>) {
-    let text = info.text;
-    let levels = &mut info.levels;
-    let mut arabic = false;
-    for ch in text.chars() {
-        if crate::shape::is_arabic_char(ch) {
-            arabic = true;
-        } else if ch.is_alphabetic() {
-            return;
-        }
-    }
-    if !arabic {
-        return;
-    }
-
-    let mut fold_from = text.len();
-    for (index, ch) in text.char_indices().rev() {
-        if ch.is_whitespace() || is_trailing_neutral(ch) {
-            fold_from = index;
-        } else {
-            break;
-        }
-    }
-    let Some(last) = text[..fold_from].chars().next_back() else {
-        return;
-    };
-    if !crate::shape::is_arabic_char(last) {
-        return;
-    }
-    let Some(level) = levels
-        .get(fold_from.saturating_sub(last.len_utf8()))
-        .copied()
-    else {
-        return;
-    };
-    for level_slot in levels.iter_mut().skip(fold_from) {
-        *level_slot = level;
-    }
-}
-
-/// Punctuation that may close an Arabic sentence or quotation.
-fn is_trailing_neutral(ch: char) -> bool {
-    ch.is_ascii_punctuation()
-        || matches!(
-            ch,
-            '\u{060C}'
-                | '\u{061B}'
-                | '\u{061F}'
-                | '\u{00AB}'
-                | '\u{00BB}'
-                | '\u{2018}'
-                | '\u{2019}'
-                | '\u{201C}'
-                | '\u{201D}'
-                | '\u{2026}'
-        )
 }
 
 pub fn is_bidi_control(ch: char) -> bool {
@@ -359,35 +291,6 @@ mod tests {
         let bidi = analyze(&row, BaseDirection::Auto);
         assert_eq!(bidi.levels, vec![1, 1, 1]);
         assert!(bidi.rtl_base);
-    }
-
-    #[test]
-    fn trailing_full_stop_stays_with_the_arabic_text() {
-        let row = row(&["م", "ر", "ح", "ب", "ا", "."]);
-        let bidi = analyze(&row, BaseDirection::Ltr);
-        assert_eq!(
-            bidi.runs.len(),
-            1,
-            "the full stop must not become a separate run that floats in the margin"
-        );
-        assert!(bidi.runs[0].rtl);
-        assert_eq!(bidi.runs[0].cells, 0..6);
-        assert_eq!(bidi.runs[0].slots, 0..6);
-        let map = VisualMap::from_bidi(&row, BaseDirection::Ltr);
-        assert_eq!(
-            map.visual_of(5),
-            0,
-            "the full stop ends the text on the left"
-        );
-        assert_eq!(map.visual_of(0), 5);
-    }
-
-    #[test]
-    fn a_latin_row_keeps_the_standard_neutral_resolution() {
-        let row = row(&["a", "b", "."]);
-        let bidi = analyze(&row, BaseDirection::Ltr);
-        assert_eq!(bidi.levels, vec![0, 0, 0]);
-        assert_eq!(bidi.runs.len(), 1);
     }
 
     #[test]
