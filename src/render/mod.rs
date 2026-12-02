@@ -886,29 +886,43 @@ impl Renderer {
             .flat_map(|cluster| cluster.glyphs.iter())
             .map(|glyph| glyph.x_advance as f32 * scale)
             .sum();
-        // Connected Arabic forms are usually narrower than their cells. Rather
-        // than stretch the letterforms to fill the run's span, keep the shaped
-        // advances and hand the leftover cell slack to the spaces between the
-        // words, the way an Arabic typesetter justifies a line. Parking that
-        // slack at the run's edge instead reads as a hole in the middle of the
-        // line as soon as a row is built from more than one run. The run still
-        // occupies exactly its own cells, so the grid, the selection bands and
-        // the cursor keep their positions. A run that would overflow is shrunk
-        // instead, and one with no spaces keeps its natural width and stays on
+        // Connected Arabic forms are usually narrower than their cells. Fill
+        // the difference by stretching the run horizontally a little and
+        // handing the rest to the spaces between the words, the way an Arabic
+        // typesetter justifies a line: stretching only the word spaces alone
+        // leaves gaps two or three cells wide on a narrow face. Parking the
+        // leftover at the run's edge instead reads as a hole in the middle of
+        // the line as soon as a row is built from more than one run. The run
+        // still occupies exactly its own cells, so the grid, the selection
+        // bands and the cursor keep their positions. A run that would overflow
+        // is shrunk instead, and one with no spaces keeps its natural width on
         // the paragraph's start edge.
         let arabic_span = (run.slots.end - run.slots.start) as f32 * cell_w;
-        let arabic_scale_x = if arabic_natural > arabic_span && arabic_natural > 0.0 {
+        let fit = if arabic_natural > 0.0 {
             arabic_span / arabic_natural
         } else {
             1.0
+        };
+        // Connected forms are narrower than their cells. A horizontal stretch
+        // closes that difference without touching the letters' height, which
+        // the fixed row height cannot absorb, and it keeps the word spaces
+        // close to their natural width. The cap keeps a face that is much
+        // narrower than the grid (or a wide-char run) from looking fat; the
+        // leftover cells go to the spaces below.
+        const MAX_STRETCH: f32 = 0.30;
+        let arabic_scale_x = if fit < 1.0 {
+            fit
+        } else {
+            fit.min(1.0 + MAX_STRETCH)
         };
         let arabic_gaps = run
             .clusters
             .iter()
             .filter(|cluster| cluster.text.chars().all(char::is_whitespace))
             .count();
-        let arabic_justify = if arabic_scale_x == 1.0 && arabic_gaps > 0 {
-            (arabic_span - arabic_natural).max(0.0) / arabic_gaps as f32
+        // Whatever the stretch leaves over goes to the word spaces.
+        let arabic_justify = if arabic_gaps > 0 {
+            (arabic_span - arabic_natural * arabic_scale_x).max(0.0) / arabic_gaps as f32
         } else {
             0.0
         };
@@ -3442,7 +3456,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_letters_keep_their_natural_width_instead_of_stretching() {
+    fn arabic_run_without_spaces_leaves_its_remainder_at_the_edge() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3552,8 +3566,8 @@ mod tests {
             .max()
             .expect("painted columns");
         assert!(
-            (hole as f32) <= 3.0 * cell_w as f32,
-            "no gap inside the line may exceed three cells (widest {hole}): {columns:?}"
+            (hole as f32) <= 2.0 * cell_w as f32,
+            "no gap inside the line may exceed two cells (widest {hole}): {columns:?}"
         );
     }
 
