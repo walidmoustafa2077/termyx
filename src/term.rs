@@ -183,10 +183,10 @@ fn user_event_for(session: u64, event: Event) -> Option<crate::event::UserEvent>
         Event::Title(title) => Some(crate::event::UserEvent::Title { session, title }),
         Event::ResetTitle => Some(crate::event::UserEvent::ResetTitle { session }),
         Event::ClipboardStore(_, text) => Some(crate::event::UserEvent::ClipboardStore(text)),
-        Event::PtyWrite(text) => Some(crate::event::UserEvent::PtyWrite {
-            session,
-            bytes: identify(text),
-        }),
+        Event::PtyWrite(text) => {
+            let bytes = identify(text);
+            Some(crate::event::UserEvent::PtyWrite { session, bytes })
+        }
         _ => None,
     }
 }
@@ -352,6 +352,12 @@ impl Terminal {
         let before = self.term.grid().total_lines();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         let replies = query_replies(bytes, self.size, self.cell);
+        // Answer size queries before the parser runs: a reply the parser writes
+        // (device attributes, say) must not overtake them, because a terminal
+        // that reads a batch of replies expects them in the order it asked.
+        for reply in replies {
+            self.reply(reply);
+        }
         if bytes
             .windows(4)
             .any(|window| window == b"\x1b[2J" || window == b"\x1b[3J")
@@ -425,10 +431,6 @@ impl Terminal {
         if alternate != self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.graphics.clear();
             self.cursor_hint = None;
-        }
-
-        for reply in replies {
-            self.reply(reply);
         }
 
         // An application takes a picture back by drawing text over it, and
@@ -518,7 +520,6 @@ impl Terminal {
         let Some((proxy, session)) = &self.events else {
             return;
         };
-        tracing::debug!(bytes = bytes.len(), "pty reply queued");
         let _ = proxy.send_event(crate::event::UserEvent::PtyWrite {
             session: *session,
             bytes,
