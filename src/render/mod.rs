@@ -388,6 +388,13 @@ impl Renderer {
                 continue;
             };
             let rtl_base = maps.get(row).is_some_and(|map| map.rtl_base());
+            // A row whose only letters are Arabic reads right to left even when
+            // the configured base direction is left to right, so its ink is
+            // anchored to the right margin. The anchor only moves the shaped run
+            // inside the cells it already owns; nothing is reordered, so a row
+            // that also holds a prompt or a TUI's borders keeps every glyph on
+            // its own column.
+            let anchor_right = rtl_base || row_is_arabic_only(line);
             for run in runs {
                 self.draw_shaped_run(
                     run,
@@ -398,7 +405,7 @@ impl Renderer {
                         index: row,
                     },
                     cursor,
-                    rtl_base,
+                    anchor_right,
                 );
             }
         }
@@ -862,7 +869,7 @@ impl Renderer {
         line: &RowSnapshot,
         row: RunRow<'_>,
         cursor: Option<(usize, usize, CursorShape)>,
-        rtl_base: bool,
+        anchor_right: bool,
     ) {
         let cell_w = self.fonts.cell_w as f32;
         let cell_h = self.fonts.cell_h as f32;
@@ -903,7 +910,7 @@ impl Renderer {
         } else {
             1.0
         };
-        let mut arabic_pen = if rtl_base {
+        let mut arabic_pen = if anchor_right {
             padding + run.slots.end as f32 * cell_w - arabic_natural * arabic_scale_x
         } else {
             padding + run.slots.start as f32 * cell_w
@@ -1486,6 +1493,29 @@ impl Renderer {
 }
 
 /// Centers a cluster that fits its slot and scales one that does not.
+/// True when a row holds Arabic letters and no left-to-right letters, i.e. it is
+/// an Arabic paragraph even though the configured base direction may be `ltr`.
+///
+/// Only the letters decide: digits, punctuation, spaces and a TUI's box drawing
+/// characters are neutral here, so a bordered panel line still counts once its
+/// content is Arabic.
+fn row_is_arabic_only(line: &crate::term::RowSnapshot) -> bool {
+    let mut arabic = false;
+    for cell in &line.cells {
+        for ch in cell.text.chars() {
+            if ch.is_whitespace() || crate::bidi::is_bidi_control(ch) {
+                continue;
+            }
+            if shape::is_arabic_char(ch) {
+                arabic = true;
+            } else if ch.is_alphabetic() {
+                return false;
+            }
+        }
+    }
+    arabic
+}
+
 fn fit_cluster(natural: f32, slot_w: f32) -> (f32, f32) {
     if slot_w <= 0.0 || natural <= 0.0 {
         return (0.0, 1.0);
@@ -3430,7 +3460,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_run_without_spaces_leaves_its_remainder_at_the_edge() {
+    fn arabic_run_without_spaces_leaves_its_remainder_at_the_start_edge() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3451,16 +3481,17 @@ mod tests {
         let snapshot = row_snapshot(cells);
         let map = VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr);
         let run = &map.runs()[0];
-        let run_end = renderer.padding() + run.slots.end as u32 * cell_w;
+        let run_start = renderer.padding() + run.slots.start as u32 * cell_w;
         renderer.draw(&snapshot, &[map], None, None);
         renderer.sync();
 
         let columns = painted_columns(&renderer);
-        let rightmost = *columns.last().expect("Arabic must paint");
+        let leftmost = *columns.first().expect("Arabic must paint");
         assert!(
-            rightmost + cell_w < run_end,
+            leftmost > run_start + cell_w,
             "Arabic must keep natural advances and leave at least a cell unused \
-             at the run end (rightmost {rightmost}, run end {run_end}): {columns:?}"
+             at the run start, where the paragraph ends (leftmost {leftmost}, \
+             run start {run_start}): {columns:?}"
         );
     }
 
@@ -3524,14 +3555,9 @@ mod tests {
         let cols = cells.len() as u32;
         renderer.resize(cell_w * cols, cell_h * 2);
         let snapshot = row_snapshot(cells);
-        // Auto base: the first strong character is Arabic, so the row is a
-        // right-to-left paragraph and the closing full stop stays at the end
-        // of the text instead of being pushed to the far edge as a separate
-        // left-to-right run.
-        let maps = [VisualMap::from_bidi(
-            &snapshot.lines[0],
-            BaseDirection::Auto,
-        )];
+        // Ltr base: the run is not reordered, but a row whose only letters are
+        // Arabic is anchored to the right margin anyway.
+        let maps = [VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr)];
         renderer.draw(&snapshot, &maps, None, None);
         renderer.sync();
 
@@ -3540,7 +3566,7 @@ mod tests {
         let last = *columns.last().expect("Arabic must paint the row");
         assert!(
             last >= renderer.pixmap.width() - renderer.padding() - cell_w,
-            "an RTL-base paragraph must end on the right edge (last painted {last}, \
+            "an Arabic-only row must end on the right edge (last painted {last}, \
              row {} wide)",
             renderer.pixmap.width()
         );

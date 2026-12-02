@@ -301,6 +301,8 @@ Bidi is per row. A wrapped RTL paragraph is therefore ordered row by row; paragr
 
 Inside a row, connected Arabic forms are narrower than their cells. A run keeps the advances its shaper produced: stretching the glyph bitmaps horizontally resamples them and reads as pixelated and wider than the configured size, and handing the slack to the word spaces opens gaps two or three cells wide on a narrow face. The leftover cells therefore stay together at the paragraph's trailing edge, where they read as one margin instead of holes between the words. The run still owns exactly its cells, so the grid, the selection bands and the cursor stay on their cells, and a run that would overflow its slots is shrunk to fit. A face whose advance matches the cell, such as the bundled Kawkab Mono (`arabic_family = "Kawkab Mono"`), fills the row without any margin.
 
+A row whose only letters are Arabic is anchored to the right margin even when `base_direction = "ltr"`, so Arabic prose starts on the right edge the way a reader expects. This moves the shaped run inside the cells it already owns and reorders nothing, which is why a prompt stays pinned to the left and a TUI's borders, box drawing and columns are never mirrored; `auto` is the only setting that can mirror a whole row and it breaks such layouts.
+
 ### 7.6 Cursor
 
 The cursor is stored as a **logical boundary plus affinity**:
