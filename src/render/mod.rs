@@ -886,50 +886,27 @@ impl Renderer {
             .flat_map(|cluster| cluster.glyphs.iter())
             .map(|glyph| glyph.x_advance as f32 * scale)
             .sum();
-        // Connected Arabic forms are usually narrower than their cells. Fill
-        // the difference by stretching the run horizontally a little and
-        // handing the rest to the spaces between the words, the way an Arabic
-        // typesetter justifies a line: stretching only the word spaces alone
-        // leaves gaps two or three cells wide on a narrow face. Parking the
-        // leftover at the run's edge instead reads as a hole in the middle of
-        // the line as soon as a row is built from more than one run. The run
-        // still occupies exactly its own cells, so the grid, the selection
-        // bands and the cursor keep their positions. A run that would overflow
-        // is shrunk instead, and one with no spaces keeps its natural width on
-        // the paragraph's start edge.
+        // Connected Arabic forms are usually narrower than their cells, so the
+        // run cannot fill its slots with its shaped advances alone. Both ways of
+        // closing that difference cost more than they buy: stretching the glyph
+        // bitmaps horizontally resamples them and reads as pixelated and wider
+        // than the configured size, and handing the slack to the word spaces
+        // opens gaps two or three cells wide on a narrow face. The run therefore
+        // keeps its shaped advances and the leftover cells stay together at the
+        // paragraph's trailing edge, where they read as one margin instead of
+        // holes between the words. It still occupies exactly its own cells, so
+        // the grid, the selection bands and the cursor keep their positions. A
+        // run that would overflow its slots is shrunk to fit.
         let arabic_span = (run.slots.end - run.slots.start) as f32 * cell_w;
-        let fit = if arabic_natural > 0.0 {
+        let arabic_scale_x = if arabic_natural > arabic_span && arabic_natural > 0.0 {
             arabic_span / arabic_natural
         } else {
             1.0
         };
-        // Connected forms are narrower than their cells. A horizontal stretch
-        // closes that difference without touching the letters' height, which
-        // the fixed row height cannot absorb, and it keeps the word spaces
-        // close to their natural width. The cap keeps a face that is much
-        // narrower than the grid (or a wide-char run) from looking fat; the
-        // leftover cells go to the spaces below.
-        const MAX_STRETCH: f32 = 0.30;
-        let arabic_scale_x = if fit < 1.0 {
-            fit
-        } else {
-            fit.min(1.0 + MAX_STRETCH)
-        };
-        let arabic_gaps = run
-            .clusters
-            .iter()
-            .filter(|cluster| cluster.text.chars().all(char::is_whitespace))
-            .count();
-        // Whatever the stretch leaves over goes to the word spaces.
-        let arabic_justify = if arabic_gaps > 0 {
-            (arabic_span - arabic_natural * arabic_scale_x).max(0.0) / arabic_gaps as f32
-        } else {
-            0.0
-        };
-        let mut arabic_pen = if arabic_justify > 0.0 || !rtl_base {
-            padding + run.slots.start as f32 * cell_w
-        } else {
+        let mut arabic_pen = if rtl_base {
             padding + run.slots.end as f32 * cell_w - arabic_natural * arabic_scale_x
+        } else {
+            padding + run.slots.start as f32 * cell_w
         };
 
         for cluster in &run.clusters {
@@ -1035,9 +1012,6 @@ impl Renderer {
                 pen += glyph.x_advance as f32 * scale * scale_x;
             }
             if run.arabic {
-                if arabic_justify > 0.0 && cluster.text.chars().all(char::is_whitespace) {
-                    pen += arabic_justify;
-                }
                 arabic_pen = pen;
             }
         }
@@ -3527,7 +3501,7 @@ mod tests {
     }
 
     #[test]
-    fn arabic_prose_justifies_across_its_cells_instead_of_leaving_holes() {
+    fn arabic_prose_leaves_no_hole_inside_a_line() {
         let Some(mut renderer) = arabic_renderer() else {
             eprintln!("skipping: no Arabic-capable system font installed");
             return;
@@ -3536,7 +3510,8 @@ mod tests {
         let cell_h = renderer.fonts.cell_h;
         // Commas and a full stop used to split the row into one run per mark,
         // and each run parked its leftover cells on one side, which showed up
-        // as a hole inside the line.
+        // as a hole inside the line. The row is one run now, so the leftover
+        // cells end up as a single margin at the paragraph edge.
         let arabic = "لم يكن يلجأ، كان يرفع كفة فقط، كأنه يعرف أنني سأتوقف.";
         let cells: Vec<Cell> = arabic
             .chars()
@@ -3549,7 +3524,14 @@ mod tests {
         let cols = cells.len() as u32;
         renderer.resize(cell_w * cols, cell_h * 2);
         let snapshot = row_snapshot(cells);
-        let maps = [VisualMap::from_bidi(&snapshot.lines[0], BaseDirection::Ltr)];
+        // Auto base: the first strong character is Arabic, so the row is a
+        // right-to-left paragraph and the closing full stop stays at the end
+        // of the text instead of being pushed to the far edge as a separate
+        // left-to-right run.
+        let maps = [VisualMap::from_bidi(
+            &snapshot.lines[0],
+            BaseDirection::Auto,
+        )];
         renderer.draw(&snapshot, &maps, None, None);
         renderer.sync();
 
@@ -3557,8 +3539,10 @@ mod tests {
         let first = *columns.first().expect("Arabic must paint the row");
         let last = *columns.last().expect("Arabic must paint the row");
         assert!(
-            (last - first) as f32 >= (cols - 2) as f32 * cell_w as f32,
-            "a justified line must reach both edges (painted {first}..{last} of {cols} cells)"
+            last >= renderer.pixmap.width() - renderer.padding() - cell_w,
+            "an RTL-base paragraph must end on the right edge (last painted {last}, \
+             row {} wide)",
+            renderer.pixmap.width()
         );
         let hole = columns
             .windows(2)
@@ -3567,7 +3551,8 @@ mod tests {
             .expect("painted columns");
         assert!(
             (hole as f32) <= 2.0 * cell_w as f32,
-            "no gap inside the line may exceed two cells (widest {hole}): {columns:?}"
+            "no gap inside the line may exceed two cells (widest {hole}, \
+             painted {first}..{last} of {cols} cells): {columns:?}"
         );
     }
 
